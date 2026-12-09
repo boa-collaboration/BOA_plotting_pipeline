@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+.DS_Store
+
+# Generated sweep/plot outputs
+sweep_*.png
+plot_data_*.json
+sweep_results*.json

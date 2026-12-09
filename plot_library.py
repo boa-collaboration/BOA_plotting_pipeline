@@ -225,7 +225,7 @@ def plot_experiment_throughput(ax, sweep_results, param_name):
 # Generic bar plot for all parameters in json
 def _bar(ax, sweep_results, field, ylabel, title, color="#4a90d9", hline=None):
     """Generic horizontal bar chart for a single absolute metric."""
-    values = [r["metric"].get(field) for r in sweep_results]
+    values = [r["metrics"].get(field) for r in sweep_results]
     labels = [str(r["param_value"]) for r in sweep_results]
     y = np.arange(len(labels))
 

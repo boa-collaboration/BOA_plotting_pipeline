@@ -15,12 +15,18 @@ Credit to [https://github.com/ajbyrnes/LossBench/](https://github.com/ajbyrnes/L
 
 ## Configuration
 
-Edit the constants at the top of `boa_sweep.py`:
+Configure paths via CLI flags (`--base-experiment`, `--dataset`, `--results-file`, `--output-plot`, `--plot-data-path`, `--dataset-label`) or environment variables:
 
-```python
-BASE_EXPERIMENT = "your_experiment_name"   # template YAML — must already exist
-DATASET_PATH    = "/path/to/data.bin"
-RESULTS_FILE    = "/path/to/results.json"
+```bash
+export BOA_BASE_EXPERIMENT="your_experiment_name"   # template YAML — must already exist
+export BOA_DATASET_PATH="/path/to/data.bin"         # optional override of YAML file_path
+export BOA_RESULTS_FILE="sweep_results.json"        # stable default so --resume and --plot-only work
+```
+
+## Install
+
+```bash
+python3 -m pip install -r requirements.txt
 ```
 
 ## Usage
@@ -35,7 +41,7 @@ python3 BOA_plotting_pipeline/boa_sweep.py --param chunks_count --values 100 250
 python3 BOA_plotting_pipeline/boa_sweep.py --param num_layers --values 1 2 4 6
 
 # Replot existing results without re-running anything:
-python3 BOA_plotting_pipeline/boa_sweep.py --param chunks_count --values 100 250 500 --plot-only
+python3 BOA_plotting_pipeline/boa_sweep.py --param chunks_count --plot-only --results-file sweep_results.json
 
 # Re-run everything from scratch ignoring saved results:
 python3 BOA_plotting_pipeline/boa_sweep.py --param num_layers --values 1 2 4 6 --no-resume
@@ -58,21 +64,21 @@ No GPU or BOA installation required — all subprocess calls are mocked.
 
 ## v2 changes
 Three modes now available!
-Mode 1 compares two experiments across several parameters. You need to inut a json that will have all the inputs from BOA v2.
-```
+Mode 1 compares two or more experiments across several parameters. Provide a `runs.json` file produced by BOA v2 (see `runs.sample.json` for an example):
+```bash
 python3 BOA_plotting_pipeline/boa_sweep.py \
     --compare-experiments \
     --runs-json /path/to/runs.json \
     --compare-params ratio_excl_model decompress_mbps test_bpp
 ```
-Mode 2 compares the same experiment of different params taken from the json.
-```
+Mode 2 sweeps a single parameter across entries or GPU runs taken from `runs.json`:
+```bash
 python3 BOA_plotting_pipeline/boa_sweep.py \
     --runs-json /path/to/runs.json \
     --param streams
 ```
-Mode 3 keeps the previous functionality of BOA since this is not deprecated and may still be useful.
-```
+Mode 3 keeps the previous live-sweep functionality of BOA since this is not deprecated and may still be useful:
+```bash
 python3 BOA_plotting_pipeline/boa_sweep.py \
     --param chunks_count --values 100 250 500 --compress-only
 ```
