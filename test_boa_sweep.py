@@ -31,7 +31,10 @@ from unittest.mock import MagicMock, patch
 # ── Make sure our modules are importable regardless of cwd ───────────────────
 sys.path.insert(0, os.path.dirname(__file__))
 
-from boa_runner import parse_metrics, set_nested, get_nested, write_config
+from boa_runner import (
+    parse_metrics, set_nested, get_nested, write_config,
+    load_runs_json, extract_metrics_from_run,
+)
 import boa_sweep as sweep_module
 import boa_plot as plot_module
 
@@ -972,6 +975,259 @@ class TestPlotSweepGridSizing(unittest.TestCase):
                 if os.path.exists(p):
                     os.unlink(p)
 
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  v2 tests — runs.json extraction, compare_experiments, run_sweep_from_json,
+#             atomic persistence, single-panel grid, and CLI
+# ══════════════════════════════════════════════════════════════════════════════
+
+SAMPLE_RUNS_JSON = os.path.join(os.path.dirname(__file__), "runs.sample.json")
+
+
+class TestRunsJsonExtraction(unittest.TestCase):
+    """load_runs_json() and extract_metrics_from_run() handle v2 JSON schemas."""
+
+    def test_load_sample_runs_json(self):
+        entries = load_runs_json(SAMPLE_RUNS_JSON)
+        self.assertEqual(len(entries), 3)
+        self.assertEqual(entries[0]["name"], "cms_bm2_k4_ctl")
+
+    def test_partial_latest_gpu_run_falls_back_to_earlier_gpu_fields(self):
+        """A decode-only newer GPU run keeps its gpu_dec while preserving earlier gpu_enc/streams."""
+        entries = load_runs_json(SAMPLE_RUNS_JSON)
+        m = extract_metrics_from_run(entries[0])
+        self.assertAlmostEqual(m["ratio_excl_model"], 4.4997)
+        self.assertAlmostEqual(m["test_bpp"], 1.77792)
+        self.assertAlmostEqual(m["decompress_mbps"], 16.95)
+        self.assertAlmostEqual(m["compress_mbps"], 18.68)
+        self.assertEqual(m["streams"], 4096)
+        self.assertEqual(m["stream_length"], 12184)
+        self.assertAlmostEqual(m["train_time_s"], 2.21 * 60)
+        self.assertAlmostEqual(m["train_mibs"], 13.85)
+        self.assertAlmostEqual(m["dataset_mib"], 47.6)
+        self.assertEqual(m["model_params"], 637784)
+
+    def test_deploy_only_entry_falls_back_to_deployed_ratio(self):
+        """Entries with training=None use deployed_ratio and ignore cpu/crossdev runs."""
+        entries = load_runs_json(SAMPLE_RUNS_JSON)
+        m = extract_metrics_from_run(entries[2])  # atlas_phys_bh_k2
+        self.assertAlmostEqual(m["ratio_excl_model"], 2.5499)
+        self.assertAlmostEqual(m["compress_mbps"], 14.65)
+        self.assertAlmostEqual(m["decompress_mbps"], 14.52)
+        self.assertEqual(m["streams"], 16384)
+        self.assertEqual(m["stream_length"], 34984)
+        self.assertIsNone(m["train_time_s"])
+
+    def test_explicit_run_override(self):
+        """Passing run= extracts metrics from that specific GPU run."""
+        entries = load_runs_json(SAMPLE_RUNS_JSON)
+        first_gpu_run = entries[2]["runs"][0]  # streams=4096
+        m = extract_metrics_from_run(entries[2], run=first_gpu_run)
+        self.assertEqual(m["streams"], 4096)
+        self.assertAlmostEqual(m["ratio_excl_model"], 2.5516)
+        self.assertAlmostEqual(m["compress_mbps"], 11.96)
+
+    def test_zero_wall_min_preserved(self):
+        entry = {"name": "zero_train", "training": {"ratio": 2.0, "wall_min": 0.0}, "runs": []}
+        m = extract_metrics_from_run(entry)
+        self.assertEqual(m["train_time_s"], 0.0)
+        self.assertIsNone(m["compress_mbps"])
+        self.assertIsNone(m["streams"])
+
+
+class TestCompareExperiments(unittest.TestCase):
+    """compare_experiments() and PLOTS_EXPERIMENT_COMPARISON work end-to-end."""
+
+    def test_compare_experiments_on_sample_json_and_plot(self):
+        """Mode 1 extracts both training entries and renders all 12 comparison panels."""
+        import io
+        from contextlib import redirect_stdout
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            results_path = os.path.join(tmpdir, "nested", "results.json")
+            png_path = os.path.join(tmpdir, "nested", "compare.png")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                results = sweep_module.compare_experiments(
+                    SAMPLE_RUNS_JSON,
+                    compare_params=["ratio_excl_model", "decompress_mbps"],
+                    results_file=results_path,
+                )
+
+            out = buf.getvalue()
+            # 'name' is ignored and should not trigger a mismatch warning
+            self.assertNotIn(": name =", out)
+            self.assertIn("emb_rank", out)
+
+            self.assertEqual(len(results), 2)
+            self.assertEqual({r["param_value"] for r in results}, {"cms_bm2_k4_ctl", "cms_bm2_k4_r4"})
+            self.assertTrue(os.path.exists(results_path))
+
+            # Regression test for KeyError: 'metric' in plot_library._bar()
+            plot_module.plot_sweep(results, param_name="experiment", output_path=png_path)
+            self.assertTrue(os.path.exists(png_path))
+            self.assertGreater(os.path.getsize(png_path), 0)
+
+    def test_compare_experiments_requires_at_least_two_training_entries(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            runs_path = os.path.join(tmpdir, "one.json")
+            with open(runs_path, "w") as f:
+                json.dump([{"name": "only_one", "training": {"ratio": 2.0}, "runs": []}], f)
+            with self.assertRaises(ValueError):
+                sweep_module.compare_experiments(
+                    runs_path, ["ratio_excl_model"], os.path.join(tmpdir, "res.json")
+                )
+
+    def test_compare_experiments_no_resume_preserves_other_params(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            results_path = os.path.join(tmpdir, "res.json")
+            sweep_module.save_results(
+                [{"param_name": "chunks_count", "param_value": 100, "experiment": "x", "metrics": {}}],
+                results_path,
+            )
+            sweep_module.compare_experiments(SAMPLE_RUNS_JSON, ["ratio_excl_model"], results_path)
+            results = sweep_module.compare_experiments(
+                SAMPLE_RUNS_JSON, ["ratio_excl_model"], results_path, skip_existing=False
+            )
+            self.assertEqual(len([r for r in results if r["param_name"] == "chunks_count"]), 1)
+            self.assertEqual(len([r for r in results if r["param_name"] == "experiment"]), 2)
+
+
+class TestRunSweepFromJson(unittest.TestCase):
+    """run_sweep_from_json() sweeps training-level and run-level parameters."""
+
+    def test_sweep_run_level_streams_from_sample_json(self):
+        """Sweeping streams extracts both 4096 and 16384 points and plots without error."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            results_path = os.path.join(tmpdir, "results.json")
+            png_path = os.path.join(tmpdir, "streams.png")
+            results = sweep_module.run_sweep_from_json(SAMPLE_RUNS_JSON, "streams", results_path)
+            values = sorted(r["param_value"] for r in results if r["param_name"] == "streams")
+            self.assertEqual(values, [4096, 16384])
+
+            plot_module.plot_sweep(results, param_name="streams", output_path=png_path)
+            self.assertTrue(os.path.exists(png_path))
+            self.assertGreater(os.path.getsize(png_path), 0)
+
+    def test_sweep_training_level_backbone_deduplicates(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            results_path = os.path.join(tmpdir, "results.json")
+            results = sweep_module.run_sweep_from_json(SAMPLE_RUNS_JSON, "backbone", results_path)
+            # Both CMS entries have backbone="bitmamba2"; only one should be kept
+            self.assertEqual(len(results), 1)
+            self.assertEqual(results[0]["param_value"], "bitmamba2")
+
+    def test_sweep_missing_field_skips_entries(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            results_path = os.path.join(tmpdir, "results.json")
+            results = sweep_module.run_sweep_from_json(SAMPLE_RUNS_JSON, "chunks_count", results_path)
+            self.assertEqual(results, [])
+
+
+class TestAtomicPersistenceAndGrid(unittest.TestCase):
+    """Atomic writes create parent dirs cleanly; 1-panel plot grids don't crash."""
+
+    def test_save_results_creates_nested_dirs_and_leaves_no_tmp(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            target_dir = os.path.join(tmpdir, "a", "b")
+            path = os.path.join(target_dir, "results.json")
+            sweep_module.save_results([{"param_name": "epochs", "param_value": 10}], path)
+            self.assertTrue(os.path.exists(path))
+            self.assertEqual(os.listdir(target_dir), ["results.json"])
+
+    def test_save_plot_data_creates_nested_dirs_and_leaves_no_tmp(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            target_dir = os.path.join(tmpdir, "nested")
+            path = os.path.join(target_dir, "plot_data.json")
+            save_plot_data([_make_sweep_result("chunks_count", 100)], "chunks_count", path)
+            self.assertTrue(os.path.exists(path))
+            self.assertEqual(os.listdir(target_dir), ["plot_data.json"])
+
+    def test_single_panel_plot_registry_does_not_crash(self):
+        results = [_make_sweep_result("single_panel_test", 100)]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            png_path = os.path.join(tmpdir, "one_panel.png")
+            with patch.dict(plot_module.PLOT_REGISTRY, {"single_panel_test": [plot_compression_ratio]}):
+                plot_module.plot_sweep(results, "single_panel_test", output_path=png_path)
+            self.assertTrue(os.path.exists(png_path))
+            self.assertGreater(os.path.getsize(png_path), 0)
+
+
+class TestCLI(unittest.TestCase):
+    """End-to-end tests for boa_sweep.main() CLI modes."""
+
+    def test_cli_compare_experiments_and_plot_only_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            results_path = os.path.join(tmpdir, "res.json")
+            png_path = os.path.join(tmpdir, "compare.png")
+            plot_data = os.path.join(tmpdir, "plot_data.json")
+            sweep_module.main([
+                "--compare-experiments",
+                "--runs-json", SAMPLE_RUNS_JSON,
+                "--results-file", results_path,
+                "--output-plot", png_path,
+                "--plot-data-path", plot_data,
+            ])
+            self.assertTrue(os.path.exists(results_path))
+            self.assertTrue(os.path.exists(png_path))
+            self.assertTrue(os.path.exists(plot_data))
+
+            # Re-plot using --plot-only without passing --runs-json
+            png_path2 = os.path.join(tmpdir, "compare_replot.png")
+            sweep_module.main([
+                "--compare-experiments",
+                "--plot-only",
+                "--results-file", results_path,
+                "--output-plot", png_path2,
+                "--plot-data-path", plot_data,
+            ])
+            self.assertTrue(os.path.exists(png_path2))
+
+    def test_cli_runs_json_streams_sweep(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            results_path = os.path.join(tmpdir, "res.json")
+            png_path = os.path.join(tmpdir, "streams.png")
+            plot_data = os.path.join(tmpdir, "plot_data.json")
+            sweep_module.main([
+                "--runs-json", SAMPLE_RUNS_JSON,
+                "--param", "streams",
+                "--results-file", results_path,
+                "--output-plot", png_path,
+                "--plot-data-path", plot_data,
+            ])
+            self.assertTrue(os.path.exists(png_path))
+            with open(plot_data) as f:
+                exported = json.load(f)
+            self.assertEqual([p["param_value"] for p in exported[0]["points"]], [4096, 16384])
+
+    def test_cli_live_sweep_requires_values(self):
+        with self.assertRaises(SystemExit) as ctx:
+            sweep_module.main(["--param", "chunks_count"])
+        self.assertEqual(ctx.exception.code, 1)
+
+    @patch("boa_sweep.plot_sweep")
+    @patch("boa_sweep.run_boa")
+    @patch("boa_sweep.write_config")
+    @patch("boa_sweep.load_base_config")
+    def test_cli_forwards_debug_and_paths(self, mock_load, mock_write, mock_run, mock_plot):
+        mock_load.return_value = {"model": {"num_layers": 2}, "file_path": "orig.bin"}
+        mock_run.return_value = {"ratio_excl_model": 2.0}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            results_path = os.path.join(tmpdir, "res.json")
+            sweep_module.main([
+                "--param", "num_layers",
+                "--values", "2",
+                "--base-experiment", "custom_base",
+                "--dataset", "/data/custom.bin",
+                "--results-file", results_path,
+                "--output-plot", os.path.join(tmpdir, "out.png"),
+                "--plot-data-path", os.path.join(tmpdir, "data.json"),
+                "--debug",
+            ])
+        mock_load.assert_called_once_with("custom_base")
+        mock_run.assert_called_once_with("sweep_num_layers_2", compress_only=False, debug=True)
+        self.assertEqual(mock_plot.call_args.kwargs["dataset_label"], "custom.bin")
 
 
 # ══════════════════════════════════════════════════════════════════════════════

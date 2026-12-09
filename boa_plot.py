@@ -8,6 +8,7 @@ in PLOT_REGISTRY. Nothing here needs to change.
 import math
 import os
 import json
+import tempfile
 import matplotlib.pyplot as plt
 from typing import Optional
 
@@ -58,7 +59,7 @@ def plot_sweep(
 
     fig, axes = plt.subplots(nrows, ncols, figsize=(8 * ncols, 6 * nrows))
     # Flatten axes so we can index them linearly regardless of shape
-    axes_flat = axes.flatten() if n > 1 else [axes]
+    axes_flat = list(axes.flat) if hasattr(axes, "flat") else [axes]
 
     fig.suptitle(
         f"BOA Constrictor — sweep over '{param_name}'\nDataset: {dataset_label}",
@@ -75,6 +76,9 @@ def plot_sweep(
     plt.tight_layout()
 
     if output_path:
+        parent = os.path.dirname(os.path.abspath(output_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         plt.savefig(output_path, dpi=150, bbox_inches="tight")
         print(f"Plot saved → {output_path}")
     else:
@@ -116,6 +120,21 @@ def save_plot_data(sweep_results, param_name, output_path):
             break
     else:
         existing.append(export)
-    with open(output_path, "w") as f:
-        json.dump(existing, f, indent=2)
+    parent = os.path.dirname(os.path.abspath(output_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", dir=parent, suffix=".tmp", delete=False, encoding="utf-8"
+        ) as f:
+            tmp_path = f.name
+            json.dump(existing, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, output_path)
+    except Exception:
+        if tmp_path and os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
     print(f"Plot data saved → {output_path}")

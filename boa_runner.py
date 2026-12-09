@@ -14,6 +14,7 @@ import subprocess
 import re
 import os
 import json
+from typing import Optional
 import yaml
 
 
@@ -215,7 +216,16 @@ def load_runs_json(path: str) -> list:
         return json.load(f)
 
 
-def extract_metrics_from_run(entry: dict) -> dict:
+def _latest_gpu_field(gpu_runs_desc: list, key: str):
+    """Return the newest non-None value for `key` across GPU runs sorted newest-first."""
+    for run in gpu_runs_desc:
+        val = run.get(key)
+        if val is not None:
+            return val
+    return None
+
+
+def extract_metrics_from_run(entry: dict, run: Optional[dict] = None) -> dict:
     """Extract our standard metrics dict from one runs.json entry.
 
     Maps the new JSON schema to the same keys the rest of the pipeline
@@ -223,37 +233,47 @@ def extract_metrics_from_run(entry: dict) -> dict:
 
     Args:
         entry: One top-level entry from runs.json (with 'name', 'training', 'runs').
+        run:   Optional specific run dict from ``entry['runs']`` to extract
+               deployment metrics from. When omitted, selects the newest
+               non-None value for each field across GPU runs.
 
     Returns:
         Metrics dict with the same keys as parse_metrics() used to return.
     """
     training = entry.get("training") or {}
-    runs = entry.get("runs") or []
+    if run is not None:
+        selected_runs = [run]
+    else:
+        runs = entry.get("runs") or []
+        gpu_runs = [r for r in runs if r.get("engine") in ("gpu", "int-gpu")]
+        selected_runs = sorted(gpu_runs, key=lambda r: r.get("ts", ""), reverse=True)
 
-    # Pick the most recent GPU run for throughput numbers
-    gpu_runs = [r for r in runs if r.get("engine") in ("gpu", "int-gpu")]
-    latest = max(gpu_runs, key=lambda r: r.get("ts", ""), default={})
+    ratio = training.get("ratio")
+    if ratio is None:
+        ratio = _latest_gpu_field(selected_runs, "deployed_ratio")
+
+    wall_min = training.get("wall_min")
+    train_time_s = wall_min * 60 if wall_min is not None else None
 
     return {
-        "ratio_excl_model":  training.get("ratio"),
+        "ratio_excl_model":  ratio,
         "ratio_incl_model":  None,          # not in new schema
         "test_bpp":          training.get("test_bpb"),
         "final_val_bpp":     None,          # not in new schema
-        "train_time_s":      training.get("wall_min", 0) * 60 if training.get("wall_min") else None,
+        "train_time_s":      train_time_s,
         "compress_time_s":   None,          # not directly available
-        "compress_mbps":     latest.get("gpu_enc"),
+        "compress_mbps":     _latest_gpu_field(selected_runs, "gpu_enc"),
         "decompress_time_s": None,
-        "decompress_mbps":   latest.get("gpu_dec"),
+        "decompress_mbps":   _latest_gpu_field(selected_runs, "gpu_dec"),
         "compressed_bytes":  None,
         "model_params":      training.get("params"),
         # Extra fields from the new schema worth keeping
         "backbone":          training.get("backbone"),
         "d_model":           training.get("d_model"),
         "num_layers":        training.get("num_layers"),
-        "lossless":          latest.get("lossless"),
-        "streams":           latest.get("streams"),
+        "lossless":          _latest_gpu_field(selected_runs, "lossless"),
+        "streams":           _latest_gpu_field(selected_runs, "streams"),
         "dataset_mib":       training.get("dataset_mib"),
         "train_mibs":        training.get("train_mibs"),
-	"dataset_mib":       training.get("dataset_mib"),
-	"stream_length":     latest.get("stream_length"),
+        "stream_length":     _latest_gpu_field(selected_runs, "stream_length"),
     }
